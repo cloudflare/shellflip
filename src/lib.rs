@@ -444,6 +444,9 @@ async fn spawn_child(
         }
     }
     let mut child = cmd.spawn()?;
+    // Only the child needs the read end. If we kept it open, writing the handover data would block
+    // forever instead of failing when the child exits without reading all of it.
+    drop(handover_r);
 
     if let Err(e) = send_parent_state(lifecycle_handler, notif_r, notif_w, handover_w).await {
         if child.kill().is_err() {
@@ -475,5 +478,41 @@ async fn send_parent_state(
             lifecycle_handler.new_process_failed().await;
             Err(e)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lifecycle::PipeWriter;
+    use async_trait::async_trait;
+    use std::time::Duration;
+    use tokio::io::AsyncWriteExt;
+
+    struct LargeHandover;
+
+    #[async_trait]
+    impl LifecycleHandler for LargeHandover {
+        async fn send_to_new_process(&mut self, mut write_pipe: PipeWriter) -> io::Result<()> {
+            // More than a pipe can buffer, so this blocks until the child reads it.
+            write_pipe.write_all(&[0; 1024 * 1024]).await?;
+            write_pipe.flush().await
+        }
+    }
+
+    #[tokio::test]
+    async fn test_child_exits_during_handover() {
+        // spawn_child re-runs this test binary. Exit without reading the handover pipe.
+        if env::var(ENV_HANDOVER_PIPE).is_ok() {
+            process::exit(1);
+        }
+
+        let res = tokio::time::timeout(
+            Duration::from_secs(10),
+            spawn_child(None, &[], &mut LargeHandover),
+        )
+        .await
+        .expect("spawn_child should not wait for a child that has exited");
+        assert_eq!(res.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
     }
 }
